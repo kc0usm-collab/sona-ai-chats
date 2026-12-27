@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Grok Chat: a conversation with xAI's Grok, in a window made for screen
+readers.
+
+    grok-chat          open the window
+
+It is a chat and nothing more, like Claude Chat: Grok can search the web
+and read web pages, but it can't open files, change anything or run
+commands on this computer.
+
+It needs a key from xAI, which works on credit bought there (F1 in the
+window tells more). The key is typed in the window (the Sign in button, or
+API key), and kept in ~/.config/sona/grok-key, which only you can read.
+(Without that file XAI_API_KEY is used, when it is set.)
+
+The conversations are kept on this computer, in
+~/.local/share/sona/grok-chat. xAI is asked not to store them ("store":
+false), so every message goes there with all that was said before it.
+
+For the curious: messages go to xAI's Responses API,
+https://api.grok.com/v1/responses.
+"""
+
+import os
+import re
+import sys
+
+# The parts the three chats share, beside this program or where it is
+# installed.
+_here = os.path.dirname(os.path.realpath(__file__))
+for _folder in (_here, os.path.join(_here, "..", "lib", "grok-chat")):
+    if os.path.isdir(os.path.join(_folder, "sonachat")):
+        sys.path.insert(0, os.path.abspath(_folder))
+        break
+
+from sonachat.chat import EFFORTS, files, help_words, in_turns, prompt  # noqa: E402
+from sonachat.keyed import KeyedAgent, KeyedBackend  # noqa: E402
+from sonachat.web import Refused, Unreachable, refusal  # noqa: E402
+from sonaagent import window as agent_window  # noqa: E402
+
+SERVICE = (os.environ.get("SONA_GROK_URL")          # (the tests' stand-in for xAI)
+           or "https://api.grok.com") + "/v1/"
+BILLING = "https://console.x.ai/team/default/billing"
+
+DEFAULT = "grok-4.7"
+# The efforts a model has, until xAI has said it.
+EFFORTS_OF = {"grok-4.5": ("low", "medium", "high"), "grok-4.3": ("none", "low", "medium")}
+# Of all that xAI lists: the models for a conversation.
+OTHER = re.compile(r"image|video|voice|code|build|multi-agent")
+
+WEB = ("When it helps, you may search the web or read a web page, and then say in a few words "
+       "where the information came from: the addresses are added under your answer.")
+
+
+def said_name(model):
+    """grok-4.7 as it is said: Grok 4.7."""
+    return model.replace("-", " ").capitalize()
+
+
+class GrokChat(KeyedAgent):
+    title = "Grok Chat"
+    prgname = "grok-chat"
+    name = program = source = "Grok"
+    command = "grok-chat"
+    settings_file, history_file, sessions_file, fixed_folder = files("grok-chat")
+    models = [("default", f"Default: {said_name(DEFAULT)}")]
+    welcome = ("This is Grok Chat: a conversation with xAI's Grok. Type a message below and "
+               "press Enter. F1 reads the keys.")
+
+    service = "xAI"
+    key_file = "grok-key"
+    key_variables = ("XAI_API_KEY",)
+    key_page = "https://console.x.ai/team/default/api-keys"
+    key_needed = ("Grok Chat needs a key from xAI before Grok can answer. The key works on "
+                  "credit that you buy from xAI: there is no free one. Press Alt+I, the Sign in "
+                  "button: it tells you how.")
+    key_note = ("Press Get a key: xAI's page for it opens in your web browser. Sign in there, "
+                "press Create API key, and copy the key. Then come back, paste it here and "
+                "press Enter. The key works on credit that you buy on the same website, under "
+                "Billing.")
+    help_whole = help_words(
+        "Grok", "Grok can search the web and read web pages.",
+        "Sign in is there when Grok has no key yet. API key, Alt+K, is for getting, changing or "
+        "removing the key.",
+        "Grok Chat uses your own key from xAI, which works on credit you buy there. A short "
+        "message costs about a cent or two with Grok 4.7. In a long conversation it is more, "
+        "because all that was said before goes along with each message, so a new conversation "
+        "is cheaper. Each web search costs half a cent more. Grok 4.3 costs about half "
+        "as much. The suggested follow-ups cost a small part of a cent each time. Your "
+        "conversations are kept on this computer.")
+
+    def backend(self, ui):
+        return GrokBackend(ui, self)
+
+    def headers(self, key):
+        return {"Authorization": "Bearer " + key}
+
+    def bad_key(self, e):
+        return e.status == 401 or e.status in (400, 403) and (
+            "api key" in e.message.lower() or "blocked" in e.code)
+
+    def fetch_models(self, request, key):
+        """What xAI says of its models, by their name."""
+        about = request.json(SERVICE + "api-key", self.headers(key))
+        if about.get("api_key_blocked") or about.get("api_key_disabled"):
+            raise Refused(403, "blocked", "This key is switched off on xAI's website.")
+        answer = request.json(SERVICE + "language-models", self.headers(key))
+        return {str(m["id"]): m for m in answer.get("models") or []
+                if isinstance(m, dict) and m.get("id")
+                and "text" in (m.get("output_modalities") or ["text"])}
+
+    def short_answer(self, request, key, ui, told, asked):
+        # The model that need not think, when there is one: it costs least.
+        model = next((m for m in ui.backend.found if "none" in ui.backend.efforts(m)),
+                     ui.backend.default())
+        least = ui.backend.efforts(model)[:1]
+        answer = request.json(SERVICE + "responses", self.headers(key), {
+            "model": model, "store": False, **({"reasoning": {"effort": least[0]}} if least else {}),
+            "input": [{"role": "system", "content": told}, {"role": "user", "content": asked}]})
+        return "\n".join(str(part.get("text") or "") for part in said_parts(answer))
+
+
+class GrokBackend(KeyedBackend):
+    def __init__(self, ui, agent):
+        super().__init__(ui, agent)
+        self.found = {}             # what xAI says of its models
+
+    # ----- models -----
+    def take_models(self, models):
+        self.found = models
+        rows = []
+        for name, about in models.items():
+            if OTHER.search(name):
+                continue
+            sent, written = (about.get("prompt_text_token_price"),
+                             about.get("completion_text_token_price"))
+            # (xAI gives cents for a hundred million.)
+            rows.append((name, said_name(name) + (
+                f": {sent / 10000:g} dollars for a million tokens sent, {written / 10000:g} for "
+                "a million written" if sent and written else "")))
+        self.ui.models = [("default", f"Default: {said_name(self.default())}")] + sorted(
+            rows, key=lambda row: version(row[0]), reverse=True)
+        self.ui.relabel()
+
+    def default(self):
+        """The model when none was chosen: DEFAULT, or, when that is gone
+        one day, the newest."""
+        plain_ones = [m for m in self.found if re.fullmatch(r"grok-[\d.]+", m)]
+        if DEFAULT in self.found or not plain_ones:
+            return DEFAULT
+        return max(plain_ones, key=version)
+
+    def model(self, settings):
+        return self.default() if settings["model"] == "default" else settings["model"]
+
+    def efforts(self, model):
+        has = ((self.found.get(model) or {}).get("capabilities") or {}).get("reasoning_effort")
+        if not isinstance(has, list):
+            has = EFFORTS_OF.get(model, ("low", "medium", "high", "xhigh"))
+        return [e for e in has if e in EFFORTS]
+
+    def effort_rows(self):
+        return [(e, EFFORTS[e]) for e in self.efforts(self.model(self.ui.settings))]
+
+    # ----- a message -----
+    def ask(self, turn, key, settings, messages):
+        model = self.model(settings)
+        body = {"model": model, "store": False, "stream": True,
+                "tools": [{"type": "web_search"}], "include": ["no_inline_citations"],
+                "input": [{"role": "system",
+                           "content": prompt("Grok", "xAI", "Grok Chat", WEB)}] + [
+                    {"role": "user" if who == "you" else "assistant", "content": text}
+                    for who, text in in_turns(messages + [{"who": "you", "text": turn.text}])]}
+        if settings["effort"] in self.efforts(model):
+            body["reasoning"] = {"effort": settings["effort"]}
+        told, answer = set(), None
+        for event in turn.request.events(SERVICE + "responses", self.agent.headers(key), body):
+            kind = event.get("type")
+            if kind == "response.output_text.delta":
+                self.say(turn, event.get("delta"))
+            elif kind in ("response.output_item.added", "response.output_item.done"):
+                item = event.get("item") if isinstance(event.get("item"), dict) else {}
+                words = search_words(item)
+                if words and item.get("id") not in told:
+                    told.add(item.get("id"))
+                    self.later(turn, self.tool, words)
+            elif kind in ("response.completed", "response.incomplete"):
+                answer = event.get("response") or {}
+            elif kind == "response.failed":
+                raise refusal(200, event.get("response"))
+            elif kind == "error":
+                raise refusal(200, event if event.get("error") else {"error": event})
+        if answer is None:
+            raise Unreachable("the connection to xAI was lost before the end of the reply.")
+        sources = []
+        for part in said_parts(answer):
+            for a in part.get("annotations") or []:
+                if isinstance(a, dict) and isinstance(a.get("url"), str) \
+                        and a["url"] not in [url for _t, url in sources]:
+                    sources.append((str(a.get("title") or ""), a["url"]))
+        cut = answer.get("status") == "incomplete" or answer.get("incomplete_details")
+        self.later(turn, self.finish, sources, {"model": model},
+                   "The reply stops here because it reached its greatest length." if cut else "")
+
+    def trouble(self, e):
+        said = e.message.lower()
+        if e.status == 402 or "credit" in said or "spending limit" in said:
+            return ("there is no credit for your key, or it is used up. You can buy some on "
+                    f"xAI's page {BILLING} and then send your message again.")
+        if e.status == 404:
+            return ("xAI does not have this model any more, or not for this key. Press Alt+O to "
+                    "choose another.")
+        return super().trouble(e)
+
+
+def version(model):
+    """What to sort grok-4.7, grok-4.3 by."""
+    return [int(n) for n in re.findall(r"\d+", model)[:3]]
+
+
+def said_parts(answer):
+    """The pieces of text in a whole answer."""
+    return [part for item in answer.get("output") or [] if isinstance(item, dict)
+            and item.get("type") == "message" for part in item.get("content") or []
+            if isinstance(part, dict) and part.get("type") == "output_text"]
+
+
+def search_words(item):
+    """What Grok looks up, to follow "Grok is "; "" when that is not known
+    yet, or it is something else."""
+    action = item.get("action") if isinstance(item.get("action"), dict) else {}
+    if item.get("type") != "web_search_call":
+        return ""
+    if action.get("query"):
+        return f"searching the web for: {action['query']}"
+    if action.get("url") and action.get("pattern"):
+        return f"looking for \"{action['pattern']}\" on the web page {action['url']}"
+    if action.get("url"):
+        return f"reading the web page {action['url']}"
+    return ""
+
+
+def main():
+    if sys.argv[1:]:
+        print(__doc__)
+        return 0 if sys.argv[1:] in (["-h"], ["--help"]) else 2
+    agent_window.run(GrokChat(), None)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

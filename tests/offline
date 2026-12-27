@@ -1,0 +1,32 @@
+#!/bin/sh
+# offline COMMAND...: runs COMMAND with no network but this computer's own
+# loopback, where pretend.py plays Google, xAI and OpenAI (it writes down
+# every request in $FAKE_LOG), and with a scratch home, $SCRATCH (under
+# /tmp/agh). Nothing can reach the internet, so no test can go to a real AI
+# service, and nothing of the person's own is read or changed. (run-all
+# makes the certificate that pretend.py uses.)
+if [ "$OFFLINE_INSIDE" != 1 ]; then
+  exec unshare --user --map-root-user --net env OFFLINE_INSIDE=1 sh "$0" "$@"
+fi
+ip link set lo up || exit 1
+here=$(dirname "$(readlink -f "$0")")
+S=${SCRATCH:?set SCRATCH to a scratch home}
+case "$S" in /tmp/agh*) ;; *) echo "not a scratch home: $S"; exit 1;; esac
+mkdir -p "$S/run" && chmod 700 "$S/run"
+export FAKE_LOG="$S/requests.log"
+: > "$FAKE_LOG"
+port=18741
+python3 -I "$here/pretend.py" $port "$FAKE_LOG" /tmp/agh-certificate/server.pem >"$S/pretend.out" 2>&1 &
+pretend=$!
+i=0; while ! python3 -I -c "import socket; socket.create_connection(('127.0.0.1', $port), 1)" 2>/dev/null; do i=$((i+1)); [ $i -gt 50 ] && break; sleep 0.1; done
+env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+  -u GEMINI_API_KEY -u GOOGLE_API_KEY -u XAI_API_KEY -u OPENAI_API_KEY \
+  HOME="$S" XDG_CONFIG_HOME="$S/.config" XDG_CACHE_HOME="$S/.cache" \
+  XDG_DATA_HOME="$S/.local/share" XDG_STATE_HOME="$S/.local/state" \
+  XDG_RUNTIME_DIR="$S/run" CODEX_HOME="$S/.codex" BROWSER=/bin/false \
+  CODEX_REFRESH_TOKEN_URL_OVERRIDE="https://127.0.0.1:$((port+1))/openai/token" \
+  CODEX_CA_CERTIFICATE=/tmp/agh-certificate/ca.pem \
+  SONA_GEMINI_URL="http://127.0.0.1:$port/google" SONA_GROK_URL="http://127.0.0.1:$port/xai" "$@"
+status=$?
+kill $pretend 2>/dev/null
+exit $status

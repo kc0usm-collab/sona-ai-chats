@@ -1,0 +1,83 @@
+#!/bin/sh
+# run-all [-v] [TEST...]: the tests of the three chats, offline, with the
+# packages as they are installed (built now from ../*-chat.nix; or say where
+# they are with GEMINI_CHAT, GPT_CHAT and GROK_CHAT). TEST is for example
+# gemini-talk; without any, all of them. They run at the same time, eight at
+# once, each with a home, a network and a hidden display of its own. -v
+# shows every line, not only what failed.
+# (About a minute for all. They wait most of the time.)
+#
+# It needs Nix, Xvfb, dbus-run-session, ip, unshare and Codex: a Sona
+# computer has them all.
+set -u
+here=$(dirname "$(readlink -f "$0")")
+show='^(FAIL|     |==|Traceback|[A-Za-z]*Error)|spd-say|in use|not a|not in'
+[ "${1:-}" = -v ] && { show='.'; shift; }
+cd /tmp || exit 1
+build() { nix build --no-link --print-out-paths --impure --expr "let pkgs = import <nixpkgs> { }; in pkgs.callPackage $here/../$1.nix { }"; }
+GEMINI_CHAT=${GEMINI_CHAT:-$(build gemini-chat)} && GPT_CHAT=${GPT_CHAT:-$(build gpt-chat)} &&
+  GROK_CHAT=${GROK_CHAT:-$(build grok-chat)} || { echo "the build failed"; exit 1; }
+python=$(nix build --no-link --print-out-paths --impure -f "$here/gui.nix")/bin/gui-python || exit 1
+echo "packages: $GEMINI_CHAT $GPT_CHAT $GROK_CHAT"
+
+# A certificate for 127.0.0.1, made anew each time and good for nothing
+# else: Codex takes only https for a ChatGPT account.
+openssl=$(nix build --no-link --print-out-paths --impure --expr '(import <nixpkgs> { }).openssl.bin')/bin/openssl || exit 1
+rm -rf /tmp/agh-certificate
+mkdir -m 700 /tmp/agh-certificate && (
+  cd /tmp/agh-certificate && kind="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes" &&
+  "$openssl" req -x509 $kind -days 2 -subj "/CN=Pretend services for the tests" -keyout ca.key -out ca.pem &&
+  "$openssl" req $kind -subj "/CN=127.0.0.1" -keyout server.key -out server.csr &&
+  echo "subjectAltName=IP:127.0.0.1" > names &&
+  "$openssl" x509 -req -in server.csr -CA ca.pem -CAkey ca.key -days 2 -extfile names -out server.pem &&
+  cat server.key >> server.pem
+) 2>/tmp/agh-certificate/log || { echo "no certificate could be made"; cat /tmp/agh-certificate/log; exit 1; }
+tests=${*:-gemini-talk gemini-trouble gemini-keys gpt-talk gpt-trouble gpt-first gpt-away gpt-slow grok-talk grok-trouble grok-keys}
+
+one() {     # one WHO-SCRIPT DISPLAY-NUMBER
+  who=${1%-*} script=${1#*-} S=/tmp/agh-$1
+  case $who in gemini) pkg=$GEMINI_CHAT;; gpt) pkg=$GPT_CHAT;; grok) pkg=$GROK_CHAT;; esac
+  rm -rf "$S"; mkdir -p "$S/.config/sona"
+  if [ "$script" != keys ]; then
+    case $who in
+      gemini) printf 'good-paid\n' > "$S/.config/sona/gemini-key";;
+      grok) printf 'xai-good\n' > "$S/.config/sona/grok-key";;
+    esac
+  fi
+  if [ $who = gpt ]; then
+    # A Codex as a person may have it: with their own rules, a tool server
+    # and a program that reads replies aloud.
+    mkdir -p "$S/.codex"
+    printf '#!/bin/sh\necho "$@" >> %s/notified.log\n' "$S" > "$S/notify"; chmod +x "$S/notify"
+    [ "$script" = away ] && port=9 || port=18742        # (nobody answers at 9)
+    printf '%s\n' "notify = [\"$S/notify\"]" 'cli_auth_credentials_store = "file"' \
+      "openai_base_url = \"https://127.0.0.1:$port/openai/backend-api/codex\"" \
+      "chatgpt_base_url = \"https://127.0.0.1:$port/chatgpt/backend-api\"" \
+      '[mcp_servers.mine]' "command = \"$S/mine\"" > "$S/.codex/config.toml"
+    printf '#!/bin/sh\necho started >> %s/mine.log\n' "$S" > "$S/mine"; chmod +x "$S/mine"
+    echo "THE PERSONS OWN RULES FOR CODING" > "$S/.codex/AGENTS.md"
+    [ "$script" = first ] || python3 -I "$here/account.py" "$S/.codex/auth.json"
+  fi
+  SCRATCH=$S timeout 170 "$here/offline" "$here/gui" "$2" "$python" "$here/drive.py" \
+    "$pkg/bin/.$who-chat-wrapped" "$who" "$script" > "$S/result" 2>&1
+  code=$?
+  grep -q '^==' "$S/result" || echo "== $who $script: it did not get to the end (code $code)" >> "$S/result"
+  [ -e "$S/notified.log" ] && echo "FAIL Codex's program for reading replies was run" >> "$S/result"
+  [ -e "$S/mine.log" ] && echo "FAIL the person's tool server was started" >> "$S/result"
+  return 0
+}
+n=70 waiting=
+for t in $tests; do
+  one "$t" $n &
+  n=$((n+1)) waiting="$waiting $!"
+  [ "$(echo $waiting | wc -w)" -ge 8 ] && { set -- $waiting; wait "$1"; shift; waiting="$*"; }
+done
+wait
+bad=0
+for t in $tests; do
+  grep -E "$show" "/tmp/agh-$t/result"
+  grep -q '^FAIL' "/tmp/agh-$t/result" || grep -q '^== .*all passed' "/tmp/agh-$t/result" || bad=1
+  grep -q '^FAIL' "/tmp/agh-$t/result" && bad=1
+done
+[ $bad = 0 ] && echo "EVERYTHING PASSED" || echo "SOMETHING FAILED"
+exit $bad

@@ -1,0 +1,13 @@
+The files in this folder are Sona's own: the window that Sona's Claude Chat
+and its other AI windows use. They are copied, unchanged, from the folder
+sona-tools/sonaagent of
+
+    https://github.com/sona-linux/Sona
+    commit 222f8e22c147763bf983a955b243a13dde3d7052 (December 26, 2026)
+
+without acp.py, which the chats don't use. They are under Sona's license,
+the GNU General Public License, version 3 or (at your option) any later
+version: see the file LICENSE.
+
+To take a newer one: copy the files again, write its commit here, and run
+tests/run-all.

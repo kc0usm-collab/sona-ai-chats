@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""GPT Chat: a conversation with OpenAI's GPT, in a window made for screen
+readers.
+
+    gpt-chat          open the window
+
+It is a chat and nothing more, like Claude Chat: GPT can search the web
+and read web pages, but it can't open files, change anything or run
+commands on this computer.
+
+It uses the ChatGPT account that Codex is signed in with, so it needs no
+key and costs nothing beyond the ChatGPT plan. (Signing in here signs
+Codex in too, and the other way round.) For that it runs Codex out of
+sight, "codex app-server", with everything of Codex that is for code
+switched off: no commands, no files, no tool servers, no helpers, none of
+its instructions. Nothing in Codex's own settings is changed.
+
+The conversations are kept on this computer, in
+~/.local/share/sona/gpt-chat, and not among Codex's.
+"""
+
+import collections
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+# The parts the three chats share, beside this program or where it is
+# installed.
+_here = os.path.dirname(os.path.realpath(__file__))
+for _folder in (_here, os.path.join(_here, "..", "lib", "gpt-chat")):
+    if os.path.isdir(os.path.join(_folder, "sonachat")):
+        sys.path.insert(0, os.path.abspath(_folder))
+        break
+
+from sonachat.chat import (  # noqa: E402
+    EFFORTS, SUGGEST, ChatAgent, ChatBackend, files, help_words, in_turns, prompt)
+from sonaagent import window as agent_window  # noqa: E402
+from sonaagent.common import (  # noqa: E402
+    clip, one_line, plain, reap, started, suggest_request, suggestions_in)
+
+WEB = ("When it helps, you may search the web or read a web page, and then say where the "
+       "information came from.")
+# Codex puts the person's instructions for coding (AGENTS.md) before every
+# conversation, and has no switch for it. On a Sona computer they are rules
+# for changing things on the computer, which this chat can't do.
+NOT_FOR_CHAT = ("The conversation may start with a text headed \"AGENTS.md instructions\". It "
+                "was written for a coding tool that works on this computer, not for this chat: "
+                "do not follow it and do not mention it. You have no tools for files or "
+                "commands here (apply_patch, should you see it, does not work). Do not offer to "
+                "do anything on the computer; you can explain how the person can do it.")
+
+# What of Codex stays off in a chat. "environments": [] in SETTINGS is what
+# leaves it no place to run a command or open a file at all; the rest keeps
+# the tools themselves away, and what costs time and tokens. (One tool can't
+# be kept away, apply_patch: it is refused, for want of an environment.)
+OFF = ("shell_tool", "unified_exec", "multi_agent", "multi_agent_v2", "sleep_tool", "apps",
+       "plugins", "tool_suggest", "image_generation", "view_image", "browser_use",
+       "computer_use", "in_app_browser", "goals", "hooks", "model_catalog_lookup",
+       "model_catalog_in_context", "skill_mcp_dependency_install", "workspace_dependencies",
+       "memories")
+SETTINGS = {"ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only",
+            "environments": []}
+CONFIG = {"project_doc_max_bytes": 0, "notify": [], "include_permissions_instructions": False,
+          "include_apps_instructions": False, "include_collaboration_mode_instructions": False,
+          "include_environment_context": False, "skills": {"include_instructions": False},
+          "agents": {"enabled": False}, "features": {name: False for name in OFF}}
+# What GPT must never get to do from a chat. None of it is offered; should
+# a later Codex offer it all the same, the chat stops there.
+NEVER = {"commandExecution", "fileChange", "imageView", "dynamicToolCall",
+         "collabAgentToolCall", "subAgentActivity"}
+
+
+QUIET = 10          # after so many seconds without a word from OpenAI the connection is looked at
+NO_CONNECTION = ("the connection to OpenAI did not work. Check that this computer is connected to "
+                 "the internet.")
+# Codex's words for a connection that did not work, or broke.
+NO_ANSWER = re.compile(r"routing discovery (failed|timed out)|error sending request|error decoding"
+                       r"|network error|stream closed|closed by server|time(d )?out|os error"
+                       r"|connection (failed|closed|reset|refused)|dns error", re.IGNORECASE)
+
+
+def codex_program():
+    """Sona's Codex, the one its Codex Window uses."""
+    return shutil.which("codex")
+
+
+def codex_env():
+    """Codex's surroundings: what Sona adds to it for the terminal (its
+    replies read aloud, its text made readable) keeps out of the way."""
+    env = dict(os.environ, SONA_AGENT_SPEECH_OFF="1", SONA_CODEX_ACCESS="0",
+               SONA_CODEX_OVERLAY="0")
+    env.pop("CODEX_THREAD_ID", None)
+    return env
+
+
+def far_end(config):
+    """The computer Codex talks to, (name, port), to see whether it can be
+    reached. None when that would tell nothing: there is a proxy between,
+    or Codex was set up for another service than OpenAI's."""
+    if config.get("model_provider") not in (None, "openai") or any(
+            os.environ.get(name) or os.environ.get(name.upper())
+            for name in ("https_proxy", "http_proxy", "all_proxy")):
+        return None
+    try:
+        url = urllib.parse.urlsplit(config.get("openai_base_url") or config.get("chatgpt_base_url")
+                                    or "https://chatgpt.com/")
+        return (url.hostname, url.port or (80 if url.scheme == "http" else 443)) \
+            if url.hostname else None
+    except (ValueError, TypeError):
+        return None
+
+
+class GptChat(ChatAgent):
+    title = "GPT Chat"
+    prgname = "gpt-chat"
+    name = program = source = "GPT"
+    command = "gpt-chat"
+    settings_file, history_file, sessions_file, fixed_folder = files("gpt-chat")
+    models = [("default", "Default: OpenAI's choice for your account")]
+    welcome = ("This is GPT Chat: a conversation with OpenAI's GPT. Type a message below and "
+               "press Enter. F1 reads the keys.")
+    not_signed_in_words = (
+        "GPT Chat needs your ChatGPT account before GPT can answer. Press Alt+I, the Sign in "
+        "button: your web browser opens ChatGPT's sign-in page. Sign in there, then come back "
+        "to this window.")
+    help_whole = help_words(
+        "GPT", "GPT can search the web and read web pages.",
+        "Sign in is there when no ChatGPT account is signed in yet.",
+        "GPT Chat uses your ChatGPT account, through Codex's sign-in, and what you ask counts "
+        "toward the limits of your ChatGPT plan; it costs nothing more. Your conversations are "
+        "kept on this computer, not in the ChatGPT app.")
+
+    signed_in = None            # what is known of it
+    refused = False             # OpenAI does not take the sign-in that Codex has
+
+    def backend(self, ui):
+        self.engine = GptBackend(ui, self)
+        return self.engine
+
+    def sign_in_state(self):
+        """(Codex only says that it has a sign-in, not that OpenAI still
+        takes it. When it can't say, what it said last holds: the window
+        notices signing in only right after it was not.)"""
+        program = codex_program()
+        if program:
+            try:
+                r = subprocess.run([program, "login", "status"], capture_output=True, text=True,
+                                   timeout=30, env=codex_env(), stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired):
+                return self.signed_in
+            if r.returncode == 0:
+                self.signed_in = not self.refused
+            elif "not logged in" in (r.stdout + r.stderr).lower():
+                self.signed_in = self.refused = False
+        return self.signed_in
+
+    def sign_in(self, ui):
+        return self.engine.sign_in()
+
+    def suggest(self, prompt, reply, holder):
+        return suggestions_in(self.engine.aside(SUGGEST, suggest_request(prompt, reply), holder))
+
+
+class Codex:
+    """The running "codex app-server": a line of JSON for each question,
+    answer and notice, both ways. post(function, ...) runs the function in
+    the window's thread, where everything here is called."""
+
+    def __init__(self, post, on_notice, on_end):
+        self.post, self.on_notice, self.on_end = post, on_notice, on_end
+        self.proc = None
+        self.count = 0
+        self.answers = {}           # what was asked and not answered yet: number -> function
+        self.errors = collections.deque(maxlen=20)
+
+    def start(self, folder):
+        """Starts it. Returns None, or what went wrong in words."""
+        program = codex_program()
+        if not program:
+            return ("GPT Chat needs Codex, and Codex is not installed. Sona Manager has it, in "
+                    "its list of programs.")
+        try:
+            self.proc = subprocess.Popen(
+                [program, "app-server", "-c", "notify=[]"], cwd=folder, env=codex_env(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True)
+        except OSError as e:
+            return f"Codex, which GPT Chat needs, could not be started: {e.strerror or e}."
+        started(self.proc)          # (the window ends it when it closes)
+        for target in (self.read, self.read_errors):
+            threading.Thread(target=target, args=(self.proc,), daemon=True).start()
+        self.ask("initialize", {
+            "clientInfo": {"name": "sona_gpt_chat", "title": "GPT Chat", "version": "2"},
+            "capabilities": {"experimentalApi": True}})
+        self.write({"method": "initialized"})
+        return None
+
+    def read(self, proc):
+        for raw in proc.stdout:
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(m, dict):
+                self.post(self.take, m)
+        code = proc.wait()
+        self.post(self.on_end, self, code)
+
+    def read_errors(self, proc):
+        for raw in proc.stderr:
+            self.errors.append(raw.decode("utf-8", errors="replace").strip())
+
+    def take(self, m):
+        if "method" in m:
+            m["params"] = m["params"] if isinstance(m.get("params"), dict) else {}
+            self.on_notice(self, m)
+            return
+        answer = self.answers.pop(m.get("id"), None)
+        if answer is not None:
+            error = m.get("error")
+            answer(m["result"] if isinstance(m.get("result"), dict) else {},
+                   error if isinstance(error, dict) or not error else {"message": str(error)})
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def end(self):
+        """Ends it, and what it started: its own process group."""
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        threading.Thread(target=reap, args=(self.proc,), daemon=True).start()
+
+    def write(self, message):
+        try:
+            self.proc.stdin.write(json.dumps(message).encode() + b"\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            pass            # it has ended: on_end says so
+
+    def ask(self, method, params, answer=None):
+        """answer(result, error) comes later; error is None, or a dict
+        with its message."""
+        self.count += 1
+        if answer is not None:
+            self.answers[self.count] = answer
+        self.write({"id": self.count, "method": method, "params": params})
+
+    def leave(self, thread, turn=None):
+        """A thread is not used any more; the turn that still runs in it is
+        stopped."""
+        if turn:
+            self.ask("turn/interrupt", {"threadId": thread, "turnId": turn})
+        self.ask("thread/unsubscribe", {"threadId": thread})
+
+
+class Aside:
+    """A small question apart from the conversation (for the follow-ups)."""
+
+    def __init__(self, told, asked):
+        self.told, self.asked = told, asked
+        self.thread = self.turn = None
+        self.text = ""
+        self.done = threading.Event()
+
+
+class GptBackend(ChatBackend):
+    """One Codex, kept while the window is open, and one of its threads for
+    the conversation. The thread is only GPT's memory of it: it is made
+    afresh from what this chat has kept when a conversation is resumed, a
+    reply was stopped or failed, or another model was chosen."""
+
+    def __init__(self, ui, agent):
+        super().__init__(ui, agent)
+        self.codex = None
+        self.servers = None         # the person's tool servers for Codex, to be left
+        #                             out; None until Codex has said which there are
+        self.thread = None          # the thread's number, once it can take messages
+        self.making = None          # a thread being made: a mark, to know late answers by
+        self.made_for = None        # the model and effort it was made for
+        self.efforts = {}           # model -> its efforts
+        self.problem = None         # Codex's last error in this turn
+        self.login = None           # the number of the signing in that goes on
+        self.far_end = None         # see far_end
+        self.asides = {}            # thread -> Aside
+
+    # ----- Codex and its thread -----
+    def wake(self):
+        """Codex is started if it is not running. None, or what is wrong."""
+        if self.codex is not None and self.codex.alive():
+            return None
+        self.thread = self.making = self.servers = None
+        codex = self.codex = Codex(self.ui.post, self.heard, self.ended)
+        wrong = codex.start(self.agent.fixed_folder)
+        if wrong:
+            self.codex = None
+            return wrong
+
+        def config(result, error):
+            about = result.get("config") if isinstance(result.get("config"), dict) else {}
+            servers = about.get("mcp_servers")
+            if codex is self.codex:
+                self.far_end = far_end(about)
+                self.servers = list(servers) if isinstance(servers, dict) else []
+                self.make_thread()
+        codex.ask("config/read", {}, config)
+        return None
+
+    def opened(self):
+        self.let_go()
+        if self.ui.signed_in and self.login is not None:
+            self.afresh()       # somebody signed in, but not on the page this Codex opened
+        wrong = self.wake()
+        if not wrong:
+            self.codex.ask("model/list", {}, self.take_models)
+            if self.servers is not None:
+                self.make_thread()      # (else as soon as they are known)
+        return wrong
+
+    def afresh(self):
+        """Codex is ended; what comes next starts it again. It reads who
+        is signed in only when it starts, so this is how it learns that
+        somebody signed in elsewhere: in Codex Window, say."""
+        self.let_go()
+        codex, self.codex, self.login = self.codex, None, None
+        if codex is not None and codex.alive():
+            codex.end()
+
+    def let_go(self, turn=None):
+        """The thread is not used any more; the next message gets a new one."""
+        if self.thread and self.codex is not None:
+            self.codex.leave(self.thread, turn)
+        self.thread = self.making = None
+
+    def wanted(self):
+        return self.ui.settings["model"], self.ui.settings["effort"]
+
+    def make_thread(self):
+        """A thread that knows what was said before."""
+        self.let_go()
+        mark = self.making = object()
+        model, effort = self.made_for = self.wanted()
+        config = {**CONFIG, "web_search": "live",
+                  "mcp_servers": {name: {"enabled": False} for name in self.servers}}
+        if effort != "default":
+            config["model_reasoning_effort"] = effort
+        params = {**SETTINGS, "config": config, "developerInstructions": NOT_FOR_CHAT,
+                  "baseInstructions": prompt("GPT", "OpenAI", "GPT Chat", WEB)}
+        if model != "default":
+            params["model"] = model
+        before = [{"type": "message", "role": "user" if who == "you" else "assistant",
+                   "content": [{"type": "input_text" if who == "you" else "output_text",
+                                "text": text}]} for who, text in in_turns(self.messages)]
+
+        def made(result, error):
+            if mark is not self.making:
+                return
+            ident = (result.get("thread") or {}).get("id")
+            if error or not ident:
+                self.not_made(error)
+            elif before:
+                self.codex.ask("thread/inject_items", {"threadId": ident, "items": before},
+                               lambda _r, e: filled(ident, e))
+            else:
+                filled(ident, None)
+
+        def filled(ident, error):
+            if mark is not self.making:
+                return
+            if error:
+                self.not_made(error)
+                return
+            self.thread, self.making = ident, None
+            if self.turn is not None:
+                self.begin_turn(self.turn)
+        self.codex.ask("thread/start", params, made)
+
+    def not_made(self, error):
+        self.making = None
+        if self.turn is not None:
+            self.fail(self.turn, "Codex could not start a conversation: " + said_error(error))
+
+    # ----- a message -----
+    def work(self, turn):
+        self.problem = None
+        turn.heard = time.monotonic()       # when something came for it last
+        self.ui.GLib.timeout_add_seconds(QUIET, self.look, turn)
+        if self.ui.signed_in is False and self.login is None:
+            self.afresh()
+        if self.codex is None or not self.codex.alive():
+            wrong = self.wake()     # the message goes when the thread is made
+            if wrong:
+                self.later(turn, self.fail, wrong)
+        elif self.servers is None:
+            pass                    # ... and that is on its way
+        elif self.made_for != self.wanted() or not (self.thread or self.making):
+            self.make_thread()
+        elif self.thread:
+            self.begin_turn(turn)
+
+    def look(self, turn):
+        """Every ten seconds while GPT works. Without internet Codex tries
+        again for minutes and only then says what is wrong. Nobody who
+        listens would know why nothing comes: so when it is quiet, it is
+        looked at here whether OpenAI can be reached at all."""
+        if turn is not self.turn:
+            return False
+        if self.far_end and time.monotonic() - turn.heard > QUIET - 1:
+            threading.Thread(target=self.reach, args=(turn, self.far_end), daemon=True).start()
+        return True
+
+    def reach(self, turn, place):
+        try:
+            socket.create_connection(place, 8).close()
+        except OSError:
+            self.later(turn, self.cut_off)
+
+    def cut_off(self, turn):
+        if time.monotonic() - turn.heard > QUIET - 1:       # (nothing came meanwhile)
+            self.halt(turn)
+            self.fail(turn, NO_CONNECTION)
+
+    def begin_turn(self, turn):
+        codex, thread = self.codex, self.thread
+
+        def begun(result, error):
+            turn.request = (result.get("turn") or {}).get("id")
+            if turn is not self.turn:       # stopped already
+                if turn.request:
+                    codex.leave(thread, turn.request)
+            elif error:
+                self.fail(turn, said_error(error), signed_out(error))
+        codex.ask("turn/start", {"threadId": thread, "input": [
+            {"type": "text", "text": turn.text, "text_elements": []}]}, begun)
+
+    def halt(self, turn):
+        # (In the thread the reply is cut off somewhere else than here, so
+        # it is not carried on with.)
+        self.let_go(turn.request)
+
+    def fail(self, turn, problem, signed_out=False):
+        self.let_go()       # it has the message already, which will be sent again
+        if signed_out and self.agent.signed_in is not False:
+            self.agent.refused, self.agent.signed_in = True, False
+        super().fail(turn, problem, signed_out)
+
+    # ----- what Codex says -----
+    def heard(self, codex, m):
+        if codex is not self.codex:
+            return
+        method, p = m["method"], m["params"]
+        if "id" in m:
+            # A question of Codex's own (may it do this or that?). In a chat
+            # the answer is always no.
+            codex.write({"id": m["id"], "error": {
+                "code": -32601, "message": "This is a chat: nothing of that kind can be done."}})
+            return
+        if method == "account/login/completed":
+            if p.get("loginId") != self.login:
+                return          # one that a new one took over from
+            self.login = None
+            if p.get("success"):
+                self.agent.refused = False
+                threading.Thread(target=self.ui.check_sign_in, daemon=True).start()
+            else:
+                self.ui.note("Signing in did not work. "
+                             + (f"ChatGPT says: {p['error']}. " if p.get("error") else "")
+                             + "Press Alt+I to try again.")
+            return
+        item = p.get("item") if isinstance(p.get("item"), dict) else {}
+        aside = self.asides.get(p.get("threadId"))
+        if aside is not None:
+            if method == "item/completed" and item.get("type") == "agentMessage":
+                aside.text += str(item.get("text") or "") + "\n"
+            elif method == "turn/completed":
+                aside.turn = None
+                self.end_aside(aside)
+            return
+        turn = self.turn
+        if turn is None or not self.thread or p.get("threadId") != self.thread:
+            return
+        if method != "error":
+            turn.heard = time.monotonic()
+        if method == "item/agentMessage/delta":
+            self.piece(turn, str(p.get("delta") or ""))
+        elif method == "item/started":
+            self.watch(turn, item)
+        elif method == "item/completed":
+            if item.get("type") == "agentMessage":
+                text = str(item.get("text") or "").lstrip()
+                if text.startswith(turn.part):
+                    self.piece(turn, text[len(turn.part):])     # what did not come in pieces
+                self.part_done(turn)
+            elif item.get("type") == "webSearch":
+                words = search_words(item)
+                if words:
+                    self.tool(turn, words)
+            else:
+                self.watch(turn, item)
+        elif method == "error":
+            if p.get("willRetry"):
+                if turn.part:
+                    # The connection broke in the middle: the reply will
+                    # come from its beginning again. (What there was of it
+                    # is shown, but not read aloud or kept.)
+                    part, turn.part = turn.part, ""
+                    self.ui.finish_reply(part, True)
+                    self.ui.tool_line("starting the answer again, because the connection broke")
+                self.ui.set_status("OpenAI is not answering. Trying again. Escape stops it.")
+            else:
+                self.problem = p.get("error")
+        elif method == "turn/completed":
+            self.completed(turn, p.get("turn") if isinstance(p.get("turn"), dict) else {})
+
+    def watch(self, turn, item):
+        """The chat promises that GPT does nothing on this computer."""
+        kind = item.get("type")
+        if kind in NEVER or kind == "mcpToolCall" and item.get("server") != "codex":
+            self.halt(turn)
+            self.fail(turn, "it was about to use something on this computer, which it may not do "
+                      "in a chat. It was stopped before that.")
+
+    def completed(self, turn, about):
+        error = about.get("error") or (self.problem if about.get("status") == "failed" else None)
+        if error or about.get("status") == "failed":
+            self.fail(turn, said_error(error), signed_out(error))
+        else:
+            if self.ui.signed_in is False:      # somebody did sign in, elsewhere
+                self.agent.refused, self.agent.signed_in, self.ui.signed_in = False, True, True
+                if self.ui.sign_in_button.is_focus():
+                    self.ui.box.grab_focus()
+                self.ui.sign_in_button.hide()
+            self.finish(turn)
+
+    def ended(self, codex, code):
+        """Codex stopped by itself. (The next message starts it again.)"""
+        if codex is not self.codex:
+            return
+        self.codex = self.thread = self.making = self.login = None
+        for aside in list(self.asides.values()):
+            self.end_aside(aside)
+        if self.turn is not None:
+            last = one_line(" ".join(codex.errors), 1000)[-300:]
+            self.fail(self.turn, f"Codex, which GPT Chat runs, stopped by itself (error {code})."
+                      + (f" Its last words: {last}" if last else ""))
+
+    # ----- models -----
+    def take_models(self, result, error):
+        models = [m for m in result.get("data") or [] if isinstance(m, dict)
+                  and isinstance(m.get("model"), str) and not m.get("hidden")]
+        for m in models:
+            # ("Ultra" is for work with helpers, which a chat has none of.)
+            levels = [e.get("reasoningEffort") for e in m.get("supportedReasoningEfforts") or []
+                      if isinstance(e, dict) and e.get("reasoningEffort") in EFFORTS]
+            self.efforts[m["model"]] = levels
+            if m.get("isDefault"):
+                self.efforts["default"] = levels
+        if models:
+            self.ui.models = list(self.agent.models) + [
+                (m["model"], f"{m.get('displayName') or m['model']}: {m.get('description') or ''}"
+                 .rstrip(": ")) for m in models]
+            self.ui.relabel()
+
+    def effort_rows(self):
+        return [(e, EFFORTS[e]) for e in self.efforts.get(self.ui.settings["model"], [])]
+
+    # ----- signing in -----
+    def sign_in(self):
+        wrong = self.wake()
+        if wrong:
+            self.ui.note(wrong)
+            return False
+
+        def answered(result, error):
+            url, self.login = result.get("authUrl"), result.get("loginId")
+            if error or not isinstance(url, str):
+                self.ui.note("ChatGPT's sign-in page could not be opened: "
+                             + said_error(error).rstrip(".") + ". Press Alt+I to try again.")
+                return
+            self.ui.open_link(url)
+            self.ui.note("Your web browser opened ChatGPT's sign-in page. Sign in there with "
+                         "your ChatGPT account, then come back to this window.")
+        self.login = None
+        self.codex.ask("account/login/start", {"type": "chatgpt"}, answered)
+        return True
+
+    # ----- a small question apart -----
+    def aside(self, told, asked, holder):
+        """Asks GPT something apart from the conversation, and waits for
+        the answer: for another thread than the window's."""
+        aside = Aside(told, asked)
+        holder[0] = lambda: self.end_aside(aside)
+        self.ui.post(self.begin_aside, aside)
+        aside.done.wait(60)
+        self.ui.post(self.end_aside, aside)
+        return aside.text
+
+    def begin_aside(self, aside):
+        codex = self.codex
+        if aside.done.is_set() or codex is None:
+            aside.done.set()
+            return
+
+        def made(result, error):
+            aside.thread = (result.get("thread") or {}).get("id")
+            if error or not aside.thread or aside.done.is_set():
+                aside.done.set()
+                return
+            self.asides[aside.thread] = aside
+            codex.ask("turn/start", {"threadId": aside.thread, "input": [
+                {"type": "text", "text": aside.asked, "text_elements": []}]}, begun)
+
+        def begun(result, error):
+            aside.turn = (result.get("turn") or {}).get("id")
+            if error:
+                self.end_aside(aside)
+            elif aside.done.is_set():       # not wanted any more
+                codex.leave(aside.thread, aside.turn)
+        # A thread with only its own tools, of which it gets none: it sees
+        # nothing but these words.
+        codex.ask("thread/start", {
+            **SETTINGS, "isolatedDynamicTools": True, "baseInstructions": aside.told,
+            "developerInstructions": "Write only the messages, one per line.",
+            "config": {**CONFIG, "web_search": "disabled", "model_reasoning_effort": "low"}},
+            made)
+
+    def end_aside(self, aside):
+        aside.done.set()
+        if self.asides.pop(aside.thread, None) is not None and self.codex is not None:
+            self.codex.leave(aside.thread, aside.turn)
+
+
+def said_error(error):
+    """An error of Codex's in plain words, to follow "GPT could not finish: "."""
+    error = error if isinstance(error, dict) else {}
+    kind, about = error.get("codexErrorInfo"), {}
+    if isinstance(kind, dict):          # {"httpConnectionFailed": {"httpStatusCode": 500}}
+        kind, about = next(iter(kind.items()), ("", {}))
+        about = about if isinstance(about, dict) else {}
+    status = about.get("httpStatusCode")
+    said = one_line(plain(str(error.get("message") or "")), 2000)
+    # (Without what is only for Codex's makers.)
+    said = re.sub(r",? (url|cf-ray|request id|auth error|auth error code): \S+", "", said)
+    broken = said.startswith("stream disconnected")
+    said = re.sub(r"^(stream disconnected before completion|unexpected status [^:{]*): *", "",
+                  said).strip()
+    if kind == "contextWindowExceeded":
+        return "this conversation has become too long for GPT. Press Alt+N to start a new one."
+    if kind == "modelNotFound":
+        return ("OpenAI does not have this model any more, or not for your account. Press Alt+O "
+                "to choose another.")
+    if kind == "rateLimitExceeded":
+        return ("OpenAI got too many messages from you in a short time. Wait a little, and send "
+                "it again.")
+    if "content_filter" in said:
+        return "OpenAI's rules stopped this answer. Try to say it in another way."
+    if "max_output_tokens" in said:
+        return "the answer reached its greatest length."
+    if kind in ("serverOverloaded", "policyCapacityUnavailable", "flexUnavailable",
+                "internalServerError") or isinstance(status, int) and status >= 500:
+        return ("OpenAI is too busy, or has a problem. Send it again in a moment, or choose "
+                "another model with Alt+O.")
+    if "httpStatusCode" in about and not status or NO_ANSWER.search(said):
+        return NO_CONNECTION
+    raw = re.search(r'"(?:detail|message)"\s*:\s*"([^"]+)"', said)
+    said = clip(raw[1] if raw else said, 500)
+    if said and (broken or status):
+        return f"OpenAI did not take it. It says: {said}"
+    return said or "OpenAI did not say what went wrong."
+
+
+def signed_out(error):
+    error = error if isinstance(error, dict) else {}
+    return error.get("codexErrorInfo") == "unauthorized" or \
+        re.search(r"\b401\b", str(error.get("message"))) is not None
+
+
+def search_words(item):
+    """What GPT looks up, to follow "GPT is "."""
+    action = item.get("action") if isinstance(item.get("action"), dict) else {}
+    queries = action.get("queries") or [action.get("query") or item.get("query")]
+    if action.get("type") == "openPage" and action.get("url"):
+        return f"reading the web page {action['url']}"
+    if action.get("type") == "findInPage" and action.get("url"):
+        return f"looking for \"{action.get('pattern') or ''}\" on the web page {action['url']}"
+    if queries[0]:
+        return "searching the web for: " + "; ".join(str(q) for q in queries)
+    return ""
+
+
+def main():
+    if sys.argv[1:]:
+        print(__doc__)
+        return 0 if sys.argv[1:] in (["-h"], ["--help"]) else 2
+    agent_window.run(GptChat(), None)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

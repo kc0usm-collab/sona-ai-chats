@@ -1,0 +1,31 @@
+#!/bin/sh
+# gui NUMBER COMMAND...: runs COMMAND on a hidden display of its own (Xvfb
+# :NUMBER), with its own D-Bus session, no accessibility bridge, and a
+# stand-in for spd-say, so nothing can reach the person's screen, sound or
+# screen reader. Run it inside tests/offline (its own home, its own
+# XDG_RUNTIME_DIR, no network).
+set -e
+number=$1; shift
+case "$HOME" in /tmp/agh*) ;; *) echo "not in a scratch home: $HOME"; exit 1;; esac
+case "$XDG_RUNTIME_DIR" in /tmp/agh*) ;; *) echo "not in a scratch runtime folder"; exit 1;; esac
+mkdir -p "$HOME/standin"
+cat > "$HOME/standin/spd-say" <<STANDIN
+#!/bin/sh
+echo "spd-say \$*" >> "$HOME/spoken.log"
+STANDIN
+chmod +x "$HOME/standin/spd-say"
+export PATH="$HOME/standin:$PATH"
+[ "$(command -v spd-say)" = "$HOME/standin/spd-say" ] || { echo "spd-say is not the stand-in"; exit 1; }
+export NO_AT_BRIDGE=1 GIO_USE_VFS=local GTK_A11Y=none
+if [ -e "/tmp/.X11-unix/X$number" ] || [ -e "/tmp/.X$number-lock" ]; then echo "display :$number is in use"; exit 1; fi
+Xvfb ":$number" -nolisten tcp -nolisten unix -screen 0 1280x1024x24 >"$HOME/xvfb.log" 2>&1 &
+xpid=$!
+# Only an abstract socket, which this network namespace keeps to itself.
+i=0; while ! python3 -I -c "import socket; s = socket.socket(socket.AF_UNIX); s.connect('\\0/tmp/.X11-unix/X$number')" 2>/dev/null && [ $i -lt 100 ]; do i=$((i+1)); sleep 0.1; done
+export DISPLAY=":$number"
+status=0
+dbus-run-session -- sh -c 'case "$DBUS_SESSION_BUS_ADDRESS" in *"$XDG_RUNTIME_DIR"*|*/tmp/dbus-*|unix:abstract=*) ;; *) echo "not a private bus: $DBUS_SESSION_BUS_ADDRESS"; exit 1;; esac; exec "$0" "$@"' "$@" || status=$?
+kill $xpid 2>/dev/null || true
+wait $xpid 2>/dev/null || true
+[ -s "$HOME/spoken.log" ] && { echo "the stand-in spd-say was asked to say:"; cat "$HOME/spoken.log"; }
+exit $status

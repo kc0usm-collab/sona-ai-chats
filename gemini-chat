@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Gemini Chat: a conversation with Google's Gemini, in a window made for
+screen readers.
+
+    gemini-chat          open the window
+
+It is a chat and nothing more, like Claude Chat: Gemini can't open files,
+change anything or run commands on this computer. It can read a web page
+when it is given the address, and search the web when the key allows it.
+
+It needs a key from Google (F1 in the window tells more). A free one
+answers messages, but has no web search. It is typed in the window (the
+Sign in button, or API key), and kept in ~/.config/sona/gemini-key, which
+only you can read. (Without that file GEMINI_API_KEY or GOOGLE_API_KEY is
+used, when one is set.)
+
+The conversations are kept on this computer, in
+~/.local/share/sona/gemini-chat. Google is asked not to store them
+("store": false), so every message goes there with all that was said
+before it. What Google does with what it gets depends on the key: with a
+free one it may use it to improve its products.
+
+For the curious: messages go to Google's Interactions API,
+https://generativelanguage.googleapis.com/v1beta/interactions.
+"""
+
+import os
+import re
+import sys
+import time
+import urllib.parse
+
+# The parts the three chats share, beside this program or where it is
+# installed.
+_here = os.path.dirname(os.path.realpath(__file__))
+for _folder in (_here, os.path.join(_here, "..", "lib", "gemini-chat")):
+    if os.path.isdir(os.path.join(_folder, "sonachat")):
+        sys.path.insert(0, os.path.abspath(_folder))
+        break
+
+from sonachat.chat import EFFORTS, files, help_words, in_turns, prompt  # noqa: E402
+from sonachat.keyed import KeyedAgent, KeyedBackend  # noqa: E402
+from sonachat.web import Refused, Unreachable, refusal  # noqa: E402
+from sonaagent import window as agent_window  # noqa: E402
+
+SERVICE = (os.environ.get("SONA_GEMINI_URL")        # (the tests' stand-in for Google)
+           or "https://generativelanguage.googleapis.com") + "/v1beta/"
+
+ALL = ("minimal", "low", "medium", "high", "xhigh")
+# The models to choose from: Google's name, how it is said, what it is
+# like, and the efforts it has.
+MODELS = [
+    ("gemini-helium", "Gemini Helium", "quick and clever, Google's choice for most things", ALL),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen", "quick, for everyday questions", ALL[1:]),
+    ("gemini-4-neon", "Gemini 4 Neon", "thinks deeper. Needs a key with billing", ALL[1:]),
+    ("gemini-4-carbon", "Gemini 4 Carbon",
+     "the most thorough, and slow. Needs a key with billing", ALL[1:4]),
+    ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "the quickest, for simple questions",
+     ALL[:4])]
+DEFAULT, QUICK = "gemini-helium", "gemini-3.5-flash-lite"
+# Google's own name for its newest model of the kind, should the default be
+# gone one day.
+NEWEST = "gemini-flash-latest"
+# Of all that Google lists: the models for a conversation in text.
+OTHER = re.compile(r"image|tts|audio|live|embed|robot|computer|vision|translate|omni|decision"
+                   r"|banana|custom|latest|-exp|-\d{3,}$|^gemini-[12][.-]")
+
+# How a message is asked for, best first, and what Gemini is told it can do
+# then. With a free key Google refuses the web search, and with it the
+# message. The last way has nothing in it that could be refused: no tools,
+# no effort, only what was said.
+FULL, NO_SEARCH, BARE = "full", "no search", "bare"
+CAN = {
+    FULL: "When it helps, you may search the web or read a web page, and then say where the "
+          "information came from.",
+    NO_SEARCH: "You can't search the web in this chat, but you can read a web page when the "
+               "person gives you its address. When a question needs today's news or facts, "
+               "say that you can't look them up.",
+    BARE: "You can't search the web or open web pages in this chat. When a question needs "
+          "today's news or facts, say that you can't look them up."}
+SEARCH_AGAIN = 1800         # seconds before a refused web search is tried again
+# Google's words for an answer that its rules stopped.
+BLOCKED = {"safety", "recitation", "language", "prohibited_content", "spii", "blocklist",
+           "content_blocked"}
+
+
+class GeminiChat(KeyedAgent):
+    title = "Gemini Chat"
+    prgname = "gemini-chat"
+    name = program = source = "Gemini"
+    command = "gemini-chat"
+    settings_file, history_file, sessions_file, fixed_folder = files("gemini-chat")
+    models = [("default", "Default: Gemini Helium, Google's choice for most things")]
+    welcome = ("This is Gemini Chat: a conversation with Google's Gemini. Type a message below "
+               "and press Enter. F1 reads the keys.")
+
+    service = "Google"
+    key_file = "gemini-key"
+    key_variables = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    key_page = "https://aistudio.google.com/apikey"
+    key_needed = ("Gemini Chat needs a key from Google before Gemini can answer. You can get one "
+                  "for free, with your Google account. Press Alt+I, the Sign in button: it "
+                  "tells you how.")
+    key_note = ("Press Get a key: Google's page for it opens in your web browser. Sign in there "
+                "with your Google account, press Create API key, and copy the key. Then come "
+                "back, paste it here and press Enter. With a free key Gemini can't search the "
+                "web, and Google may use what you write to improve its products. People there "
+                "may read it, so leave out what is private. With a key that has billing, "
+                "neither is so.")
+    help_whole = help_words(
+        "Gemini", "Gemini can read a web page when you give it the address, and search the web "
+        "if your key allows it: a free key does not.",
+        "Sign in is there when Gemini has no key yet. API key, Alt+K, is for getting, changing "
+        "or removing the key.",
+        "Gemini Chat uses your own key from Google. With a free key it costs nothing, and "
+        "Google sets a limit on how much you can ask in a minute and in a day. Each model has "
+        "its own limit, so another model may still answer when one has reached it. Your "
+        "conversations are kept on this computer.")
+
+    def backend(self, ui):
+        return GeminiBackend(ui, self)
+
+    def load_settings(self, data):
+        # Whether it was said already that this key has no web search.
+        return {"nosearch": data.get("nosearch") is True}
+
+    def status_extra(self, ui):
+        return "There is no web search with this key. " if ui.settings["nosearch"] else ""
+
+    def new_key(self, ui, models):
+        ui.settings["nosearch"] = False
+        ui.save()
+        ui.backend.search_again = 0.0
+        super().new_key(ui, models)
+
+    def headers(self, key):
+        return {"x-goog-api-key": key, "Api-Revision": "2026-05-20"}
+
+    def bad_key(self, e):
+        said = e.message.lower()
+        return e.status == 401 or "API_KEY_INVALID" in e.code or e.status in (400, 403) and (
+            "api key" in said and re.search(r"not valid|invalid|expired|leaked|not found", said)
+            is not None)
+
+    def fetch_models(self, request, key):
+        """{Google's name: how it is said} of the models there are."""
+        found, more = {}, ""
+        for _page in range(10):
+            answer = request.json(SERVICE + "models?pageSize=1000" + more, self.headers(key))
+            for m in answer.get("models") or []:
+                name = str(m.get("name") or "").removeprefix("models/")
+                if "generateContent" in (m.get("supportedGenerationMethods") or []):
+                    found[name] = str(m.get("displayName") or name)
+            if not answer.get("nextPageToken"):
+                break
+            more = "&pageToken=" + urllib.parse.quote(str(answer["nextPageToken"]), safe="")
+        return found
+
+    def short_answer(self, request, key, ui, told, asked):
+        answer = request.json(SERVICE + "interactions", self.headers(key), {
+            "model": QUICK, "store": False, "system_instruction": told, "input": asked,
+            "generation_config": {"thinking_level": "minimal"}})
+        return "\n".join(str(c.get("text") or "") for step in answer.get("steps") or []
+                         if step.get("type") == "model_output" for c in step.get("content") or [])
+
+
+class GeminiBackend(KeyedBackend):
+    def __init__(self, ui, agent):
+        super().__init__(ui, agent)
+        self.found = {}             # the models Google lists for this key
+        self.bare = False           # this conversation only goes the bare way
+        self.search_again = 0.0     # not to ask for a web search before then
+
+    # ----- models -----
+    def take_models(self, models):
+        self.found = models
+        self.ui.models = list(self.agent.models) + [
+            (name, f"{said}: {what}") for name, said, what, _e in MODELS
+            if not models or name in models] + [
+            (name, said) for name, said in sorted(models.items(), reverse=True)
+            if name.startswith("gemini-") and not OTHER.search(name)
+            and name not in [m[0] for m in MODELS]]
+        self.ui.relabel()
+
+    def model(self, settings):
+        if settings["model"] != "default":
+            return settings["model"]
+        return NEWEST if self.found and DEFAULT not in self.found else DEFAULT
+
+    def efforts(self, model):
+        return next((e for name, _s, _w, e in MODELS if name == model), ALL[1:4])
+
+    def effort_rows(self):
+        return [(e, EFFORTS[e]) for e in self.efforts(self.model(self.ui.settings))]
+
+    # ----- a message -----
+    def opened(self):
+        self.bare = False
+        return super().opened()
+
+    def ask(self, turn, key, settings, messages):
+        ways = [BARE] if self.bare else [NO_SEARCH, BARE]
+        if not self.bare and time.monotonic() >= self.search_again:
+            ways.insert(0, FULL)
+        for way in ways:
+            try:
+                ending = self.once(turn, key, settings, messages, way, ways[0] == FULL)
+                break
+            except Refused as e:
+                # Another way may do, unless some of the reply has come
+                # already, or the way has nothing to do with it. (A web
+                # search has a limit of its own, 429, and so has money, 402.)
+                if turn.began or way == BARE or self.agent.bad_key(e) or by_the_rules(e) or \
+                        not (e.status in (400, 403) or e.status in (402, 429) and way == FULL):
+                    raise
+        self.bare = way == BARE
+        if way == FULL:
+            self.later(turn, self.search_known, True)
+        self.later(turn, self.finish, *ending)
+
+    def search_known(self, turn, there):
+        """Whether this key has web search showed just now. That it has
+        none is said once, before the reply; F2 says it from then on."""
+        if not there:
+            self.search_again = time.monotonic() + SEARCH_AGAIN
+        if there == self.ui.settings["nosearch"]:
+            self.ui.settings["nosearch"] = not there
+            self.ui.save()
+            if not there:
+                self.ui.note("Google does not let Gemini search the web with this key, so it "
+                             "answers from what it knows. It can still read a web page when you "
+                             "give it the address.")
+
+    def body(self, turn, settings, messages, way):
+        model = self.model(settings)
+        body = {"model": model, "store": False, "stream": True,
+                "system_instruction": prompt("Gemini", "Google", "Gemini Chat", CAN[way]),
+                "input": steps_of(messages + [{"who": "you", "text": turn.text}], way != BARE)}
+        if way != BARE:
+            body["tools"] = [{"type": "url_context"}]
+            if way == FULL:
+                body["tools"].insert(0, {"type": "google_search"})
+            if settings["effort"] in self.efforts(model):
+                body["generation_config"] = {"thinking_level": settings["effort"]}
+        return body
+
+    def once(self, turn, key, settings, messages, way, searched):
+        """Asks for the reply in one way. Returns what finish() wants.
+        searched: it was asked with a web search first."""
+        body = self.body(turn, settings, messages, way)
+        steps, sources, status = {}, [], None
+        for event in turn.request.events(SERVICE + "interactions", self.agent.headers(key), body):
+            kind = event.get("event_type")
+            if kind == "interaction.created" and searched and way == NO_SEARCH:
+                # It goes without: so the search was what Google refused.
+                self.later(turn, self.search_known, False)
+            elif kind == "step.start":
+                step = event.get("step") if isinstance(event.get("step"), dict) else {}
+                steps[event.get("index")] = dict(step)
+                for part in step.get("content") or []:
+                    self.say(turn, part.get("text"))
+            elif kind == "step.delta" and isinstance(event.get("delta"), dict):
+                self.delta(turn, steps.setdefault(event.get("index"), {}), event["delta"],
+                           sources)
+            elif kind == "interaction.completed":
+                status = (event.get("interaction") or {}).get("status")
+            elif kind == "error":
+                raise refusal(200, event)
+        if status in ("completed", "incomplete"):
+            kept = [step for _n, step in sorted(steps.items())
+                    if step.get("type") and (step["type"] != "model_output"
+                                             or step.get("content"))]
+            return (sources, {"model": body["model"], "steps": kept},
+                    "The reply stops here because it reached its greatest length."
+                    if status == "incomplete" else "")
+        if status is None:
+            raise Unreachable("the connection to Google was lost before the end of the reply.")
+        raise Refused(500, status, "The answer could not be finished.")
+
+    def delta(self, turn, step, delta, sources):
+        """A piece of a step. The steps are put together here just as they
+        come: they go back to Google with the next message, and it wants
+        them unchanged."""
+        kind = delta.get("type")
+        if kind == "text":
+            content = step.setdefault("content", [])
+            if content and content[-1].get("type") == "text":
+                content[-1] = {**content[-1], "text": content[-1].get("text", "")
+                               + str(delta.get("text") or "")}
+            else:
+                content.append({"type": "text", "text": str(delta.get("text") or "")})
+            self.say(turn, str(delta.get("text") or ""))
+            return
+        if kind == "text_annotation_delta":
+            for a in delta.get("annotations") or []:
+                url = a.get("url") if isinstance(a, dict) else None
+                if isinstance(url, str) and url not in [u for _t, u in sources]:
+                    sources.append((str(a.get("title") or ""), url))
+            return
+        if kind == "thought_summary":
+            step.setdefault("summary", []).append(delta.get("content"))
+            return
+        given = delta.get("arguments") if isinstance(delta.get("arguments"), dict) else {}
+        if kind == "google_search_call" and given.get("queries"):
+            self.later(turn, self.tool, "searching the web for: "
+                       + "; ".join(str(q) for q in given["queries"]))
+        elif kind == "url_context_call" and given.get("urls"):
+            self.later(turn, self.tool, "reading the web page "
+                       + " and ".join(str(u) for u in given["urls"]))
+        for name, value in delta.items():
+            if name == "type":
+                continue
+            if isinstance(value, str) and isinstance(step.get(name), str):
+                step[name] += value
+            elif isinstance(value, list) and isinstance(step.get(name), list):
+                step[name] = step[name] + value
+            elif isinstance(value, dict) and isinstance(step.get(name), dict):
+                step[name] = {**step[name], **value}
+            else:
+                step[name] = value
+
+    def trouble(self, e):
+        if "model_not_found" in e.code or e.status == 404:
+            return ("Google does not have this model any more, or not for this key. Press Alt+O "
+                    "to choose another.")
+        if e.status == 402:
+            return ("the credit of your Google key is used up. Add some at "
+                    "https://aistudio.google.com/billing")
+        if e.status == 429:
+            other = " Each model has a limit of its own: with Alt+O you can choose another."
+            if re.search(r"quota_exceeded|PerDay", e.code + e.message):
+                return ("the limit of your key for today is reached. Google starts counting "
+                        "again at midnight, Pacific time." + other)
+            return super().trouble(e) + other
+        if by_the_rules(e):
+            return "Google's rules stopped this answer. Try to say it in another way."
+        return super().trouble(e)
+
+
+def by_the_rules(e):
+    """Whether it is Google's rules that stopped the answer."""
+    return bool(BLOCKED & set(e.code.lower().split()))
+
+
+def steps_of(messages, whole):
+    """What was said, as Google's Interactions API takes it. whole: with
+    the thinking marks and searches of the replies, as they came."""
+    steps, text = [], []
+
+    def flush():
+        for who, said in in_turns(text):
+            steps.append({"type": "user_input" if who == "you" else "model_output",
+                          "content": [{"type": "text", "text": said}]})
+        text.clear()
+    for m in messages:
+        if whole and m.get("steps"):
+            flush()
+            steps.extend(m["steps"])
+        else:
+            text.append(m)
+    flush()
+    return steps
+
+
+def main():
+    if sys.argv[1:]:
+        print(__doc__)
+        return 0 if sys.argv[1:] in (["-h"], ["--help"]) else 2
+    agent_window.run(GeminiChat(), None)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
